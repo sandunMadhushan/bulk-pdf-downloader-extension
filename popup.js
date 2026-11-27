@@ -1,10 +1,77 @@
-// ---- Generic page scan (v1 behavior, extended in v2.1/2.2 for LMS pages) --
-// Runs inside the target page. Must be fully self-contained (no outside
-// references) because chrome.scripting.executeScript injects it as-is.
-function scanPageForPdfs() {
-  function isPdfUrl(url) {
-    const clean = url.split("#")[0].split("?")[0];
-    return clean.toLowerCase().endsWith(".pdf");
+// ---- Generic page scan (v1 behavior, extended in v2.1/2.2/2.6) -------------
+// Runs inside every frame of the target page that the extension can reach.
+// Must be fully self-contained (no outside references) because
+// chrome.scripting.executeScript injects it as-is.
+//
+// Each result is either "sure" (the URL, link attributes or Moodle icon say
+// it is a PDF) or a guess (the link only hints at it). Same-origin guesses
+// are checked with a HEAD request; whatever can't be checked is listed
+// unticked.
+async function scanPageForPdfs() {
+  const CHECK_LIMIT = 40;
+  const CHECK_BATCH = 8;
+  const CHECK_TIMEOUT_MS = 4000;
+  const CHECK_DEADLINE_MS = 6000;
+  const FILE_PARAMS = /^(file|filename|fname|f|name|attachment|download|doc|document|path|filepath|pdf)$/i;
+  // "PDF", "[pdf]", "Download PDF (2 MB)" -- useless as a filename.
+  const GENERIC_LABEL = /^[\[(\s]*(?:(?:download|view|open|get|read|full[\s-]?text|here|click here|link|file|pdf)[\s:\-]*)+(?:\([^)]*\))?[\])\s]*$/i;
+
+  function decode(text) {
+    try {
+      return decodeURIComponent(text);
+    } catch (e) {
+      return text; // a stray "%" must not abort the whole scan
+    }
+  }
+
+  function parseUrl(raw, base) {
+    try {
+      const u = new URL(raw, base || location.href);
+      return /^(https?|file):$/.test(u.protocol) ? u : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function lastSegment(u) {
+    return decode(u.pathname.split("/").filter(Boolean).pop() || "");
+  }
+
+  // What the URL alone says: { url, name, sure } or null.
+  function pdfFromUrl(u) {
+    if (u.pathname.toLowerCase().endsWith(".pdf")) return { url: u.href, name: lastSegment(u), sure: true };
+
+    // pdf.js / Google-style viewers: the real file is in a parameter.
+    if (/viewer|gview/i.test(u.pathname)) {
+      for (const key of ["file", "url", "src"]) {
+        const value = u.searchParams.get(key);
+        const inner = value && parseUrl(value, u.href);
+        if (inner && inner.pathname.toLowerCase().endsWith(".pdf")) {
+          return { url: inner.href, name: lastSegment(inner), sure: true };
+        }
+      }
+    }
+
+    // download.php?file=paper.pdf
+    for (const [key, value] of u.searchParams) {
+      if (FILE_PARAMS.test(key) && /\.pdf$/i.test(value)) {
+        return { url: u.href, name: value.split(/[\\/]/).pop(), sure: true };
+      }
+    }
+
+    // /pdf/2301.00001 (arXiv), /doi/pdf/10.1145/..., /articles/123/pdf
+    const segments = u.pathname.toLowerCase().split("/").filter(Boolean);
+    const at = segments.findIndex((s) => s === "pdf" || s === "pdfdirect" || s === "epdf");
+    if (at >= 0) {
+      const isLast = at === segments.length - 1;
+      const id = u.searchParams.get("id");
+      const numbered = /\d/.test(segments.slice(at + 1).join("/"));
+      if (numbered || (isLast && (id || /\d/.test(segments.slice(0, at).join("/"))))) {
+        const name = isLast ? id || segments[at - 1] || "" : lastSegment(u);
+        return { url: u.href, name, sure: false };
+      }
+    }
+    return null;
   }
 
   // CONFIRMED against a live Moodle 4.x/Boost course page (real console
@@ -28,9 +95,22 @@ function scanPageForPdfs() {
     return null;
   }
 
-  function hasPdfIcon(a) {
-    const container = findIconContainer(a) || a;
-    const img = container.querySelector("img[src]");
+  // Walking far up for an icon is only safe for Moodle activity links. On an
+  // arbitrary site it reaches page-wide containers, where one PDF icon would
+  // mark every link as a PDF -- so there the icon must belong to the link.
+  function ownIconContainer(a) {
+    if (a.querySelector("img[src]")) return a;
+    const parent = a.parentElement;
+    return parent && parent.querySelectorAll("a[href]").length === 1 && parent.querySelector("img[src]") ? parent : null;
+  }
+
+  function isMoodleActivity(u) {
+    return /\/mod\/[a-z]+\/view\.php$/i.test(u.pathname);
+  }
+
+  function hasPdfIcon(a, u) {
+    const container = isMoodleActivity(u) ? findIconContainer(a) : ownIconContainer(a);
+    const img = container && container.querySelector("img[src]");
     if (!img) return false;
     // Use the URL's pathname, not the raw src string -- Moodle's icon URLs
     // often carry a query string (e.g. ".../f/pdf?filtericon=1") that a
@@ -85,55 +165,103 @@ function scanPageForPdfs() {
   // appear in the main content, so they're skipped for icon detection.
   const NOT_A_FILE_LINK = ".sectionname, [data-for='section_title'], .course-section-header, .courseindex";
 
+  // The page itself is the PDF (a tab or frame showing the built-in viewer).
+  if (document.contentType === "application/pdf") {
+    const here = new URL(location.href);
+    return { title: document.title, items: [{ url: here.href, label: lastSegment(here), sections: [], sure: true }] };
+  }
+
   const found = new Map();
 
   // The same resource can be linked twice (e.g. Moodle's course-index
   // drawer and the main course content) -- keep whichever copy knows its
-  // section, and the first non-empty label.
-  function addFound(url, label, sections) {
+  // section, and the first useful label.
+  function addFound(url, label, sections, sure, urlName) {
+    const name = label && !GENERIC_LABEL.test(label) ? label : "";
     const existing = found.get(url);
     if (!existing) {
-      found.set(url, { url, label, sections });
+      found.set(url, { url, name, urlName, sections, sure });
       return;
     }
-    if (!existing.label && label) existing.label = label;
+    if (!existing.name && name) existing.name = name;
     if (existing.sections.length === 0 && sections.length > 0) existing.sections = sections;
+    existing.sure = existing.sure || sure;
   }
 
+  const here = location.href.split("#")[0];
+
   document.querySelectorAll("a[href]").forEach((a) => {
-    let url;
-    try {
-      url = new URL(a.getAttribute("href"), location.href).href;
-    } catch (e) {
-      return; // ignore malformed URLs
-    }
+    const u = parseUrl(a.getAttribute("href"));
+    if (!u) return;
     const label = cleanLabel(a);
-    if (isPdfUrl(url)) {
-      addFound(url, label || decodeURIComponent(url.split("/").pop()), sectionNames(a));
-    } else if (label && !a.closest(NOT_A_FILE_LINK) && hasPdfIcon(a)) {
-      // e.g. a Moodle "mod/resource/view.php?id=123" wrapper link
-      addFound(url, label, sectionNames(a));
+    const fromUrl = pdfFromUrl(u);
+    if (fromUrl && fromUrl.sure) {
+      addFound(fromUrl.url, label, sectionNames(a), true, fromUrl.name);
+      return;
+    }
+    if (u.href.split("#")[0] === here || a.closest(NOT_A_FILE_LINK)) return;
+
+    const downloadName = a.getAttribute("download") || "";
+    const declared = (a.getAttribute("type") || "").toLowerCase() === "application/pdf" || /\.pdf$/i.test(downloadName);
+    // e.g. a Moodle "mod/resource/view.php?id=123" wrapper link
+    const icon = hasPdfIcon(a, u);
+    const moodleFile = icon && !!label && isMoodleActivity(u);
+    const hint = [label, a.getAttribute("title"), a.getAttribute("aria-label")].join(" ");
+
+    if (declared || moodleFile) {
+      addFound(u.href, label, sectionNames(a), true, downloadName || lastSegment(u));
+    } else if (fromUrl || icon || /\bpdf\b/i.test(hint)) {
+      addFound(u.href, label, sectionNames(a), false, fromUrl ? fromUrl.name : lastSegment(u));
     }
   });
 
   document.querySelectorAll("embed[src], object[data], iframe[src]").forEach((el) => {
-    const raw = el.getAttribute("src") || el.getAttribute("data");
-    if (!raw) return;
-    try {
-      const url = new URL(raw, location.href).href;
-      if (isPdfUrl(url) && !found.has(url)) {
-        addFound(url, decodeURIComponent(url.split("/").pop()), sectionNames(el));
-      }
-    } catch (e) {
-      /* ignore */
+    const u = parseUrl(el.getAttribute("src") || el.getAttribute("data") || "");
+    if (!u) return;
+    const fromUrl = pdfFromUrl(u);
+    if ((el.getAttribute("type") || "").toLowerCase() === "application/pdf") {
+      addFound(u.href, "", sectionNames(el), true, lastSegment(u));
+    } else if (fromUrl) {
+      addFound(fromUrl.url, "", sectionNames(el), fromUrl.sure, fromUrl.name);
     }
   });
+
+  // Check guesses against what the server says the link is.
+  async function verify(item) {
+    if (new URL(item.url).origin !== location.origin) return; // can't ask cross-origin
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), CHECK_TIMEOUT_MS);
+    try {
+      const res = await fetch(item.url, { method: "HEAD", credentials: "same-origin", signal: controller.signal });
+      if (!res.ok) return; // HEAD refused -- leave it unverified
+      const type = (res.headers.get("content-type") || "").toLowerCase();
+      const disposition = res.headers.get("content-disposition") || "";
+      if (type.includes("application/pdf") || /\.pdf\b/i.test(disposition)) item.sure = true;
+      else if (type.startsWith("text/html")) found.delete(item.url); // an ordinary page
+    } catch (e) {
+      /* unverified */
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const guesses = Array.from(found.values()).filter((item) => !item.sure).slice(0, CHECK_LIMIT);
+  const deadline = Date.now() + CHECK_DEADLINE_MS;
+  for (let i = 0; i < guesses.length && Date.now() < deadline; i += CHECK_BATCH) {
+    await Promise.all(guesses.slice(i, i + CHECK_BATCH).map(verify));
+  }
 
   // Used to name the combined zip, e.g. "E-Library - Department of Computing.zip".
   const heading = document.querySelector(".page-header-headings h1, #page-header h1, h1");
   const title = (heading && heading.textContent.replace(/\s+/g, " ").trim()) || document.title || "";
 
-  return { title, items: Array.from(found.values()) };
+  const items = Array.from(found.values(), ({ url, name, urlName, sections, sure }) => ({
+    url,
+    label: name || urlName || "",
+    sections,
+    sure,
+  }));
+  return { title, items };
 }
 
 // ---- Folder layout from Moodle section names --------------------------------
@@ -260,15 +388,18 @@ let activeTabId = null;
 let items = []; // normalized: { key, filename, folder, type, postTitle, selected, payload }
 let activeTypeFilter = "all";
 let pageTitle = ""; // names the combined zip
+let running = false; // a download job is active in background.js
 
-function sanitizeFilename(name) {
-  return name.replace(/[\\/:*?"<>|]/g, "_").slice(0, 150);
-}
-
+// chrome.downloads rejects names containing control/invisible characters or
+// starting with a dot, and the length cap must not cut off the extension.
 function suggestFilename(label, index) {
-  let base = label && label.length > 0 ? label : `document-${index + 1}`;
-  if (!base.toLowerCase().endsWith(".pdf")) base += ".pdf";
-  return sanitizeFilename(base);
+  const base = (label || "")
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+    .replace(/[\\/:*?"<>|~]/g, "_")
+    .replace(/\.pdf$/i, "")
+    .slice(0, 146)
+    .replace(/^[.\s]+|[.\s]+$/g, "");
+  return `${base || `document-${index + 1}`}.pdf`;
 }
 
 // ---- Rendering ------------------------------------------------------------
@@ -276,22 +407,24 @@ function badgeLabel(type) {
   return { pdf: "PDF", doc: "Doc", slides: "Slides", sheet: "Sheet", unknown: "Other" }[type] || "";
 }
 
-function render() {
+function visibleItems() {
   const filterText = filterEl.value.trim().toLowerCase();
-  listEl.innerHTML = "";
-
-  const visible = items.filter((it) => {
+  return items.filter((it) => {
     if (activeTypeFilter !== "all" && it.type !== activeTypeFilter) return false;
-    if (filterText && !`${it.folder}/${it.filename}`.toLowerCase().includes(filterText)) return false;
-    return true;
+    return !filterText || `${it.folder}/${it.filename}`.toLowerCase().includes(filterText);
   });
+}
+
+function render() {
+  listEl.innerHTML = "";
+  const visible = visibleItems();
 
   emptyStateEl.style.display = items.length === 0 ? "block" : "none";
   emptyStateEl.textContent =
     items.length === 0
       ? mode === "classroom"
         ? "No PDFs/Docs found yet — try Deep scan to load lazy content."
-        : "No PDF links found on this page."
+        : "No PDF links found on this page. Files hidden behind buttons, inside some viewers or in content embedded from another site can't be detected. If you can open a PDF in its own tab, click the icon there."
       : "No matches.";
   if (items.length > 0 && visible.length === 0) emptyStateEl.style.display = "block";
 
@@ -315,8 +448,9 @@ function render() {
     nameRow.title = item.filename;
     if (item.type) {
       const badge = document.createElement("span");
-      badge.className = `pdfBadge ${item.type}`;
-      badge.textContent = badgeLabel(item.type);
+      badge.className = `pdfBadge ${item.unverified ? "unknown" : item.type}`;
+      badge.textContent = item.unverified ? "Unverified" : badgeLabel(item.type);
+      if (item.unverified) badge.title = "This link may not be a PDF, so it starts unticked";
       nameRow.appendChild(badge);
     }
 
@@ -337,36 +471,67 @@ function render() {
 }
 
 function updateFooterAndSelectAll() {
-  const visible = items.filter((it) => activeTypeFilter === "all" || it.type === activeTypeFilter);
+  const visible = visibleItems();
   const selectedCount = items.filter((it) => it.selected).length;
-  downloadBtn.textContent = `Download selected (${selectedCount})`;
-  downloadBtn.disabled = selectedCount === 0;
+  downloadBtn.textContent = running ? "Downloading…" : `Download selected (${selectedCount})`;
+  downloadBtn.disabled = running || selectedCount === 0;
   const visSelected = visible.filter((it) => it.selected).length;
   selectAllEl.checked = visible.length > 0 && visSelected === visible.length;
   selectAllEl.indeterminate = visSelected > 0 && visSelected < visible.length;
 }
 
 // ---- Generic-page scanning ------------------------------------------------
+function toGenericItem(found, index) {
+  const filename = suggestFilename(found.label, index);
+  const folder = folderPathForSections(found.sections || []);
+  return {
+    key: found.url,
+    filename,
+    folder,
+    type: "pdf",
+    postTitle: "",
+    unverified: !found.sure,
+    selected: found.sure,
+    payload: { url: found.url, filename, folder, viewUrl: found.url },
+  };
+}
+
+// The tab's own URL, for a tab showing a PDF the scan can't be injected into.
+function pdfTabItems(tab) {
+  let u;
+  try {
+    u = new URL(tab.url);
+  } catch {
+    return [];
+  }
+  if (!/\.pdf$/i.test(u.pathname) && !/\/pdf\/[^/]*\d/i.test(u.pathname)) return [];
+  const label = u.pathname.split("/").filter(Boolean).pop();
+  return [toGenericItem({ url: u.href, label, sections: [], sure: true }, 0)];
+}
+
 async function scanGeneric(tab) {
-  const [result] = await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    func: scanPageForPdfs,
-  });
-  const scan = (result && result.result) || { title: "", items: [] };
-  pageTitle = scan.title;
-  items = scan.items.map((f, i) => {
-    const filename = suggestFilename(f.label, i);
-    const folder = folderPathForSections(f.sections || []);
-    return {
-      key: f.url,
-      filename,
-      folder,
-      type: "pdf",
-      postTitle: "",
-      selected: true,
-      payload: { url: f.url, filename, folder, viewUrl: f.url },
-    };
-  });
+  let results;
+  try {
+    results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: scanPageForPdfs,
+    });
+  } catch (e) {
+    // One unreachable frame can fail the whole call -- try the page alone.
+    results = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: scanPageForPdfs });
+  }
+  results.sort((a, b) => a.frameId - b.frameId);
+
+  const found = new Map();
+  pageTitle = "";
+  for (const { frameId, result } of results) {
+    if (!result) continue;
+    if (!frameId) pageTitle = result.title;
+    for (const item of result.items) {
+      if (!found.has(item.url)) found.set(item.url, item);
+    }
+  }
+  items = Array.from(found.values()).map(toGenericItem);
 }
 
 // ---- Classroom scanning ----------------------------------------------------
@@ -406,7 +571,7 @@ async function scanClassroom(tab, deep) {
 }
 
 // ---- Boot / mode detection --------------------------------------------------
-async function boot() {
+async function scanActiveTab() {
   statusEl.textContent = "";
   emptyStateEl.style.display = "block";
   emptyStateEl.textContent = "Scanning page…";
@@ -448,25 +613,106 @@ async function boot() {
     try {
       await scanGeneric(tab);
     } catch (e) {
-      emptyStateEl.textContent = "Couldn't scan this page (permissions or restricted URL).";
-      statusEl.textContent = String(e.message || e);
-      return;
+      items = pdfTabItems(tab);
+      if (items.length === 0) {
+        emptyStateEl.textContent = "Chrome doesn't allow extensions to read this page.";
+        statusEl.textContent = String(e.message || e);
+        return;
+      }
     }
+    if (items.length === 0) items = pdfTabItems(tab);
   }
 
   render();
   updateFooterAndSelectAll();
+  const unverified = items.filter((it) => it.unverified).length;
+  if (unverified) statusEl.textContent = `${unverified} unverified link${unverified === 1 ? " is" : "s are"} unticked.`;
+}
+
+function progressText(job) {
+  if (job.stage === "saving") return "Saving zip…";
+  return job.asZip ? `Fetching ${job.done} / ${job.total} for zip…` : `Downloading ${job.done} / ${job.total}…`;
+}
+
+function describeFailure(reason, source) {
+  if (reason === "interstitial") {
+    return source === "classroom"
+      ? "Drive blocked automatic download"
+      : "the site sent a web page instead of a PDF (you may need to sign in)";
+  }
+  if (/^SERVER_(FORBIDDEN|UNAUTHORIZED)/.test(reason)) return "the site refused access (sign in and try again)";
+  if (reason === "SERVER_BAD_CONTENT") return "the site no longer has this file";
+  if (/^(NETWORK|SERVER)_/.test(reason)) return "network or server problem";
+  if (/^FILE_/.test(reason)) return "couldn't save to disk";
+  if (reason === "USER_CANCELED") return "cancelled";
+  return `download failed (${reason || "unknown error"})`;
+}
+
+function showResult(result) {
+  const { zipped = 0, saved = 0, failed = 0, failures = [], error, source, asZip } = result;
+  const parts = [];
+  if (zipped) parts.push(`${zipped} in the zip`);
+  if (saved) parts.push(asZip ? `${saved} saved separately` : `${saved} saved`);
+  if (failed) parts.push(`${failed} failed`);
+  statusEl.textContent = error ? `Failed: ${error}` : `Done — ${parts.join(", ")}.`;
+
+  failuresBox.classList.toggle("hidden", failures.length === 0);
+  failuresHeading.textContent = `${failed} file(s) need manual download:`;
+  failuresList.innerHTML = "";
+  failures.forEach((f) => {
+    const li = document.createElement("li");
+    if (f.viewUrl) {
+      const a = document.createElement("a");
+      a.href = "#";
+      a.textContent = f.filename;
+      a.title = "Open in a new tab so you can save it manually";
+      a.addEventListener("click", (e) => {
+        e.preventDefault();
+        chrome.tabs.create({ url: f.viewUrl });
+      });
+      li.appendChild(a);
+    } else {
+      li.textContent = f.filename;
+    }
+    li.append(` — ${describeFailure(f.reason, source)}`);
+    failuresList.appendChild(li);
+  });
+}
+
+// The popup closes as soon as the user clicks elsewhere, while the download
+// carries on in background.js -- pick the progress (or result) back up.
+const RESULT_KEEP_MS = 10 * 60 * 1000;
+
+async function restoreJobState() {
+  const response = await chrome.runtime.sendMessage({ type: "GET_JOB_STATUS" }).catch(() => null);
+  running = !!(response && response.job);
+  if (running) {
+    statusEl.textContent = progressText(response.job);
+  } else {
+    const { lastResult } = await chrome.storage.session.get("lastResult");
+    if (lastResult && Date.now() - lastResult.finishedAt < RESULT_KEEP_MS) showResult(lastResult);
+    await chrome.storage.session.remove("lastResult");
+  }
+  if (items.length > 0 || running) updateFooterAndSelectAll();
+}
+
+async function boot() {
+  await scanActiveTab();
+  await restoreJobState();
 }
 
 // ---- Event wiring -----------------------------------------------------------
 selectAllEl.addEventListener("change", () => {
-  const visible = items.filter((it) => activeTypeFilter === "all" || it.type === activeTypeFilter);
+  const visible = visibleItems();
   visible.forEach((it) => (it.selected = selectAllEl.checked));
   render();
   updateFooterAndSelectAll();
 });
 
-filterEl.addEventListener("input", render);
+filterEl.addEventListener("input", () => {
+  render();
+  updateFooterAndSelectAll();
+});
 rescanBtn.addEventListener("click", boot);
 
 deepScanBtn.addEventListener("click", async () => {
@@ -502,62 +748,33 @@ const ZIP_THRESHOLD = 10;
 
 downloadBtn.addEventListener("click", async () => {
   const selected = items.filter((it) => it.selected);
-  if (selected.length === 0) return;
-  downloadBtn.disabled = true;
+  if (selected.length === 0 || running) return;
+  running = true;
+  updateFooterAndSelectAll();
   failuresBox.classList.add("hidden");
 
   const payloads = selected.map((it) => it.payload);
   const asZip = mode === "generic" && selected.length >= ZIP_THRESHOLD;
 
-  statusEl.textContent = asZip
-    ? `Fetching 0 / ${selected.length} for zip…`
-    : `Downloading 0 / ${selected.length}…`;
+  statusEl.textContent = progressText({ asZip, done: 0, total: selected.length });
   chrome.runtime.sendMessage(
-    { type: "DOWNLOAD_PDFS", files: payloads, asZip, tabId: activeTabId, zipName: pageTitle },
-    () => {}
+    { type: "DOWNLOAD_PDFS", files: payloads, asZip, tabId: activeTabId, zipName: pageTitle, source: mode },
+    (response) => {
+      if (response && !response.started) statusEl.textContent = "A download is already running.";
+    }
   );
 });
 
 chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === "DOWNLOAD_PROGRESS") {
-    statusEl.textContent =
-      msg.stage === "saving"
-        ? "Saving zip…"
-        : msg.asZip
-          ? `Fetching ${msg.done} / ${msg.total} for zip…`
-          : `Downloading ${msg.done} / ${msg.total}…`;
-  } else if (msg.type === "DOWNLOAD_COMPLETE") {
-    const succeeded = msg.done - msg.failed;
-    statusEl.textContent = msg.error
-      ? `Failed: ${msg.error}`
-      : msg.asZip
-        ? `Done — ${succeeded} file${succeeded === 1 ? "" : "s"} zipped${msg.failed ? `, ${msg.failed} failed` : ""}.`
-        : `Done — ${succeeded} saved${msg.failed ? `, ${msg.failed} failed` : ""}.`;
+    running = true;
+    statusEl.textContent = progressText(msg);
     updateFooterAndSelectAll();
-
-    if (msg.failed > 0 && msg.failures && msg.failures.length) {
-      failuresBox.classList.remove("hidden");
-      failuresHeading.textContent = `${msg.failed} file(s) need manual download:`;
-      failuresList.innerHTML = "";
-      msg.failures.forEach((f) => {
-        const li = document.createElement("li");
-        if (f.viewUrl) {
-          const a = document.createElement("a");
-          a.href = "#";
-          a.textContent = f.filename;
-          a.title = "Open in Drive so you can save it manually";
-          a.addEventListener("click", (e) => {
-            e.preventDefault();
-            chrome.tabs.create({ url: f.viewUrl });
-          });
-          li.appendChild(a);
-        } else {
-          li.textContent = f.filename;
-        }
-        li.append(` — ${f.reason === "interstitial" ? "Drive blocked automatic download" : f.reason || "failed"}`);
-        failuresList.appendChild(li);
-      });
-    }
+  } else if (msg.type === "DOWNLOAD_COMPLETE") {
+    running = false;
+    showResult(msg);
+    updateFooterAndSelectAll();
+    chrome.storage.session.remove("lastResult");
   } else if (msg.type === "CLASSROOM_SCAN_PROGRESS" && mode === "classroom") {
     if (msg.status === "expanding") statusEl.textContent = "Expanding collapsed sections…";
     else if (msg.status === "scrolling") statusEl.textContent = "Scrolling to load more posts…";

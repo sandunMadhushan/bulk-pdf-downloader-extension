@@ -69,28 +69,31 @@ function attemptDownload(url, filename) {
 
         const timer = setTimeout(() => finish({ ok: true, downloadId, reason: "timeout-assumed-ok" }), DOWNLOAD_TIMEOUT_MS);
 
+        const check = () => {
+          chrome.downloads.search({ id: downloadId }, (results) => {
+            const info = results && results[0];
+            if (!info || info.state === "in_progress" || settled) return;
+            if (info.state === "interrupted") {
+              finish({ ok: false, reason: info.error || "interrupted" });
+            } else if (info.mime && info.mime.startsWith("text/html")) {
+              // A web page (Drive's "can't scan for viruses" warning, a login
+              // page...), not the PDF -- remove it and report failure so the
+              // caller can try the next candidate.
+              chrome.downloads.removeFile(downloadId, () => {
+                void chrome.runtime.lastError;
+                finish({ ok: false, reason: "interstitial" });
+              });
+            } else {
+              finish({ ok: true, downloadId });
+            }
+          });
+        };
+
         const listener = (delta) => {
-          if (delta.id !== downloadId) return;
-          if (delta.state && delta.state.current === "interrupted") {
-            finish({ ok: false, reason: "interrupted" });
-          } else if (delta.state && delta.state.current === "complete") {
-            chrome.downloads.search({ id: downloadId }, (results) => {
-              const info = results[0];
-              const isHtmlInterstitial = info && info.mime && info.mime.startsWith("text/html");
-              if (isHtmlInterstitial) {
-                // This is almost certainly Drive's "can't scan this file for
-                // viruses" warning page, not the actual PDF -- remove it and
-                // report failure so the caller can try the next candidate.
-                chrome.downloads.removeFile(downloadId, () => {
-                  finish({ ok: false, reason: "interstitial" });
-                });
-              } else {
-                finish({ ok: true, downloadId });
-              }
-            });
-          }
+          if (delta.id === downloadId && delta.state) check();
         };
         chrome.downloads.onChanged.addListener(listener);
+        check();
       }
     );
   });
@@ -109,25 +112,45 @@ async function downloadFile(file) {
   return { ok: false, reason: lastReason, file };
 }
 
-async function downloadIndividually(files) {
-  let done = 0;
-  let failed = 0;
-  const failures = [];
+// The one download run in progress. The popup closes whenever the user clicks
+// elsewhere, so progress lives here and the result in storage.session.
+let currentJob = null;
 
-  for (const file of files) {
-    const result = await downloadFile(file);
-    if (!result.ok) {
-      failed += 1;
-      failures.push({ filename: file.filename, reason: result.reason, viewUrl: file.viewUrl });
-    }
-    done += 1;
-    chrome.runtime.sendMessage({ type: "DOWNLOAD_PROGRESS", done, total: files.length, asZip: false }).catch(() => {});
-    await sleep(DELAY_MS);
-  }
-
-  chrome.runtime.sendMessage({ type: "DOWNLOAD_COMPLETE", done, failed, failures, asZip: false }).catch(() => {});
+function notifyPopup(message) {
+  chrome.runtime.sendMessage(message).catch(() => {});
 }
 
+function makeReporter() {
+  const result = { zipped: 0, saved: 0, failed: 0, failures: [] };
+  const push = () => notifyPopup({ type: "DOWNLOAD_PROGRESS", ...currentJob });
+  return {
+    result,
+    // inZip says where a successful file ended up.
+    fileDone(file, outcome, inZip = false) {
+      if (!outcome.ok) {
+        result.failed += 1;
+        result.failures.push({ filename: file.filename, reason: outcome.reason, viewUrl: file.viewUrl });
+      } else if (inZip) {
+        result.zipped += 1;
+      } else {
+        result.saved += 1;
+      }
+      currentJob.done += 1;
+      push();
+    },
+    saving() {
+      currentJob.stage = "saving";
+      push();
+    },
+  };
+}
+
+async function downloadIndividually(files, report) {
+  for (const file of files) {
+    report.fileDone(file, await downloadFile(file));
+    await sleep(DELAY_MS);
+  }
+}
 
 // Bundling requires the actual bytes (not just triggering a save-to-disk).
 // A background-page fetch() to a cross-origin URL turned out to be
@@ -135,15 +158,13 @@ async function downloadIndividually(files) {
 // generic "TypeError: Failed to fetch", even after the caller had been
 // granted the "<all_urls>" optional host permission via chrome.permissions.
 // request). Rather than chase that further, this runs the fetch *inside the
-// target tab itself* via chrome.scripting.executeScript -- since zip mode
-// only ever bundles items that came from scanning that same tab (see the
-// mode === "generic" check in popup.js), the file is always same-origin to
-// the page, so this is exactly like the page fetching its own file: no
-// CORS issue, no extra permission prompt, just the activeTab/scripting
-// access the extension already has.
+// target tab itself* via chrome.scripting.executeScript, which needs no
+// permission beyond the activeTab/scripting access the extension already
+// has. This works for the page's own files; files on other origins are
+// often blocked by CORS and are saved separately instead (saveSeparately).
 async function fetchBase64InPage(url) {
   try {
-    const res = await fetch(url, { credentials: "include" });
+    const res = await fetch(url, { credentials: "same-origin" });
     if (!res.ok) return { ok: false, reason: `http-${res.status}` };
     const contentType = res.headers.get("content-type") || "";
     if (contentType.startsWith("text/html")) return { ok: false, reason: "interstitial" };
@@ -210,28 +231,13 @@ function startDownload(url, filename) {
   });
 }
 
-function makeZipReporter(total) {
-  const report = { done: 0, failed: 0, failures: [] };
-  report.fileDone = (file, result) => {
-    if (!result.ok) {
-      report.failed += 1;
-      report.failures.push({ filename: file.filename, reason: result.reason, viewUrl: file.viewUrl });
-    }
-    report.done += 1;
-    chrome.runtime
-      .sendMessage({ type: "DOWNLOAD_PROGRESS", done: report.done, total, asZip: true })
-      .catch(() => {});
-  };
-  report.saving = () => {
-    chrome.runtime
-      .sendMessage({ type: "DOWNLOAD_PROGRESS", stage: "saving", done: report.done, total, asZip: true })
-      .catch(() => {});
-  };
-  report.complete = () => {
-    const { done, failed, failures } = report;
-    chrome.runtime.sendMessage({ type: "DOWNLOAD_COMPLETE", done, failed, failures, asZip: true }).catch(() => {});
-  };
-  return report;
+// The in-tab fetch only works for files the page itself may read: PDFs on
+// another domain or CDN are usually blocked, and so is everything if the tab
+// has navigated away. chrome.downloads has no such limit, so anything that
+// can't go in the zip is saved as a separate file instead.
+async function saveSeparately(file, report) {
+  report.fileDone(file, await downloadFile(file));
+  await sleep(DELAY_MS);
 }
 
 // ---- Preferred path: one zip, built incrementally in an offscreen document
@@ -371,8 +377,10 @@ async function zipViaOffscreen(zip, files, tabId, zipBase, report) {
     if (result.ok) {
       await zip.addFile(folderPrefix(file) + file.filename, result.base64);
       added += 1;
+      report.fileDone(file, result, true);
+    } else {
+      await saveSeparately(file, report);
     }
-    report.fileDone(file, result);
   }
   if (added === 0) return;
 
@@ -429,8 +437,10 @@ async function zipViaDataUrls(files, tabId, zipBase, report) {
       category = top;
       writer.add(folderPrefix(file) + file.filename, [data]);
       partBytes += data.length;
+      report.fileDone(file, result, true);
+    } else {
+      await saveSeparately(file, report);
     }
-    report.fileDone(file, result);
   }
   report.saving();
   await flush(false);
@@ -446,9 +456,8 @@ function sanitizeZipBase(name) {
   return clean || `BulkPDFDownloader-${new Date().toISOString().replace(/[:.]/g, "-")}`;
 }
 
-async function downloadAsZip(files, tabId, zipName) {
+async function downloadAsZip(files, tabId, zipName, report) {
   const zipBase = sanitizeZipBase(zipName);
-  const report = makeZipReporter(files.length);
   const zip = await openOffscreenZip();
 
   if (zip) {
@@ -463,29 +472,43 @@ async function downloadAsZip(files, tabId, zipName) {
   } else {
     await zipViaDataUrls(files, tabId, zipBase, report);
   }
+}
 
-  report.complete();
+async function runJob(message) {
+  const files = message.files || [];
+  const report = makeReporter();
+  let error;
+  try {
+    if (message.asZip) await downloadAsZip(files, message.tabId, message.zipName, report);
+    else await downloadIndividually(files, report);
+  } catch (e) {
+    console.error("Bulk PDF Downloader: download run crashed", e);
+    error = String((e && e.message) || e);
+  }
+
+  const lastResult = {
+    ...report.result,
+    error,
+    asZip: !!message.asZip,
+    source: message.source,
+    finishedAt: Date.now(),
+  };
+  await chrome.storage.session.set({ lastResult }).catch(() => {});
+  currentJob = null;
+  notifyPopup({ type: "DOWNLOAD_COMPLETE", ...lastResult });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.type !== "DOWNLOAD_PDFS") return;
-
-  const files = message.files || [];
-  const run = message.asZip ? downloadAsZip(files, message.tabId, message.zipName) : downloadIndividually(files);
-  run.catch((e) => {
-    console.error("Bulk PDF Downloader: download run crashed", e);
-    chrome.runtime
-      .sendMessage({
-        type: "DOWNLOAD_COMPLETE",
-        done: 0,
-        failed: files.length,
-        failures: [],
-        asZip: !!message.asZip,
-        error: String((e && e.message) || e),
-      })
-      .catch(() => {});
-  });
-
-  sendResponse({ started: true });
-  return true;
+  if (message.type === "GET_JOB_STATUS") {
+    sendResponse({ job: currentJob });
+  } else if (message.type === "DOWNLOAD_PDFS") {
+    if (currentJob) {
+      sendResponse({ started: false });
+      return;
+    }
+    // Set before anything async so a second click can't start a second run.
+    currentJob = { asZip: !!message.asZip, done: 0, total: (message.files || []).length };
+    runJob(message);
+    sendResponse({ started: true });
+  }
 });

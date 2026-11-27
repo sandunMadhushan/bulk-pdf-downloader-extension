@@ -408,3 +408,29 @@ connected browser session. What that confirmed, and what's still inferred:
   old names where they describe past versions.
 - Users who already have files in `Downloads/BulkPDFGrabber/` keep them
   there; new downloads go to the new folder.
+
+## v2.6.0: make it work beyond Moodle
+
+Prompted by negative store reviews and a code review. Reproduced on a local
+test site against v2.5.2: 9 of 15 listed files failed.
+
+- **Zip mode lost every cross-origin file.** The v2.3.3 assumption that
+  scanned files are same-origin to the tab only holds for sites like Moodle.
+  The in-tab fetch now uses `credentials: "same-origin"`, and anything it
+  can't fetch is saved separately through `chrome.downloads`.
+- **Detection** also reads PDF filenames in query parameters, viewer
+  parameters, `/pdf/<id>` paths, `type`/`download` attributes and link
+  text. Guesses are checked with a same-origin HEAD request; unchecked ones
+  are listed unticked. All frames the extension can reach are scanned.
+- **Icon detection** walks up ancestors only for Moodle `/mod/*/view.php`
+  links. Elsewhere one PDF icon in a wide container marked unrelated links
+  (Home, Contact) as PDFs.
+- **Job state** lives in `background.js` so a reopened popup shows progress
+  or the result, and a second run can't start.
+- Failure messages no longer blame Drive on non-Classroom sites.
+- Select All only affects the files left visible by the text filter and type
+  chips (it used to change hidden ones too).
+
+Not yet checked by hand: a live Moodle course, live Classroom, a PDF tab in
+non-headless Chrome, and the toolbar-click `activeTab` grant (the automated
+test stood in a host permission for it).

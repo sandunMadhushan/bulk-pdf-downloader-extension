@@ -1,14 +1,18 @@
 # Bulk PDF Downloader
 
-Scan any web page for PDF links, pick the ones you want, and download them
+Scan a web page for PDF links, pick the ones you want, and download them
 all in one click — no more clicking "Save As" 15 times in a row.
+
+**Free: no paid version, no trial, no limits, no account.**
 
 ## Features
 
-- Detects PDF links anywhere on the page you're viewing, including LMS
-  wrapper links (e.g. Moodle's `mod/resource/view.php?id=...`) that don't
-  end in `.pdf` but show a PDF file-type icon — works across Moodle
-  themes/versions, tested against multiple live Moodle sites
+- Detects ordinary PDF links, many that don't end in `.pdf` (download
+  scripts, `/pdf/...` addresses, viewer links), embedded PDFs, and a PDF
+  already open in the tab
+- Detects LMS wrapper links (e.g. Moodle's `mod/resource/view.php?id=...`)
+  that show a PDF file-type icon — tested against multiple live Moodle sites
+- Links that might not be PDFs are marked **Unverified** and left unticked
 - On Google Classroom, also detects Drive/Docs/Slides/Sheets attachments on
   Stream and Classwork posts and downloads them as PDFs, with a "Deep scan"
   that auto-expands and scrolls the page to catch lazy-loaded content
@@ -16,14 +20,23 @@ all in one click — no more clicking "Save As" 15 times in a row.
 - Filter the list by filename, or (on Classroom) by file type
 - **Downloading 10+ files from a regular page (not Classroom) bundles them
   into a single `.zip`** instead of triggering that many separate downloads
-  — one zip even for 400+ file (1GB+) courses, named
-  after the course
+  — one zip even for 400+ file (1GB+) courses, named after the course. Files
+  that can't be added to the zip (e.g. hosted on another site) are saved
+  separately
 - On Moodle, files are sorted into folders by course section. Past-paper
   sections like "First Year - Semester II Examination - Oct / Nov 2025"
   become `Year 1/Semester 2/2025 Oct-Nov/`
 - Downloads go into a `BulkPDFDownloader/` folder inside your normal Downloads
   folder, organized into a subfolder per class when scanning Classroom
+- Downloads carry on if the popup closes; reopen it to see progress
 - Nothing is uploaded anywhere — everything happens locally in your browser
+
+## What it can't do
+
+It can't find PDFs that only appear after clicking a button, are drawn page
+by page in a protected viewer, sit inside content embedded from another site,
+or that your account isn't allowed to open. Found a page where it fails?
+[Open an issue](https://github.com/sandunMadhushan/bulk-pdf-downloader-extension/issues).
 
 ## Install
 
@@ -67,7 +80,9 @@ infinite-scroll page), click the ⟳ button to rescan.
 
 Zip-bundling (10+ files on a regular page) doesn't need any extra
 permission beyond the above — it reads the files from inside the page you
-already scanned, the same way the page's own scripts could.
+already scanned, the same way the page's own scripts could. To check whether
+a doubtful link is really a PDF, it may ask the site you're viewing for that
+link's headers.
 
 This extension does not collect, store, or transmit any personal data to any
 server. All scanning and downloading happens entirely on your own device,
